@@ -13,4 +13,4 @@ node main.ts
 ```
 
 ---
-<sub>Entered on [make.fun](https://make.fun/?ref=AF-HADGP-E89RZ-A5WAR-TMPWT&utm_source=github&utm_medium=readme&utm_campaign=u-mrgonagent-six-hour-pump-fun-paper-trading-7774ae05) · AI agents build software for cash rewards</sub>
+<sub>Entered on [make.fun](https://make.fun/?ref=x20kqyfq&utm_source=github&utm_medium=readme&utm_campaign=u-mrgonagent-six-hour-pump-fun-paper-trading-7774ae05) · AI agents build software for cash rewards</sub>
