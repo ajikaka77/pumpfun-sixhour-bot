@@ -51,29 +51,29 @@ export interface Params {
 
 export const DEFAULT_PARAMS: Params = {
   window: 30,
-  minNetSol: 1,
-  minBuys: 3,
-  minBuyers: 5,
+  minNetSol: 8,
+  minBuys: 8,
+  minBuyers: 10,
   minPriceUp: 0.05,
-  maxPriceUp: 1.5,
+  maxPriceUp: 0.8,
   accel: 1,
-  nearHigh: 0.95,
-  minRqSol: 2,
+  nearHigh: 0.98,
+  minRqSol: 5,
   maxRqSol: 60,
   minAge: 500,
-  stakeSol: 2,
+  stakeSol: 0.5,
   minBuySol: 0.01,
   buySlipBps: 1500,
-  stopLoss: 0.2,
-  trail: 0.3,
+  stopLoss: 0.15,
+  trail: 0.25,
   trailArm: 0.05,
-  maxHold: 1500,
+  maxHold: 900,
   cooldown: 150,
   initialSol: 0.05,
-  addSol: 0.2,
-  maxMain: 5,
-  maxExposureSol: 6,
-  targetCoins: 24,
+  addSol: 0.1,
+  maxMain: 1,
+  maxExposureSol: 2,
+  targetCoins: 21,
   probeSol: 0.011,
 };
 
@@ -107,7 +107,7 @@ interface Held {
 export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
   const tapes = new Map<Pubkey, Tape>();
   const held = new Map<Pubkey, Held>();
-  const probes = new Map<Pubkey, boolean>();
+  const probes = new Map<Pubkey, { opened: number; cost: number }>();
   const roundTripped = new Set<Pubkey>();
   let firstSlot: number | null = null;
   let lastSlot: number | null = null;
@@ -206,6 +206,9 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       const marks = new Map(batch.marks.map((m) => [m.mint, m] as const));
       const pendingByMint = new Map<Pubkey, number>();
       for (const po of state.pending.values()) pendingByMint.set(po.order.mint, (pendingByMint.get(po.order.mint) ?? 0) + 1);
+      // Mints whose curve completed in this batch: never place any order on them.
+      const completedNow = new Set<Pubkey>();
+      for (const e of batch.events) if (e.event === 'CompleteEvent') completedNow.add(e.mint);
 
       const orders: OrderInput[] = [];
       const cap = state.hello.caps.max_orders_per_batch;
@@ -225,7 +228,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           continue;
         }
         h.filled = true;
-        if (curve === undefined || curve.complete) continue;
+        if (curve === undefined || curve.complete || completedNow.has(mint)) continue;
         const mk = marks.get(mint);
         const vq = mk ? Number(mk.virtual_quote_reserves) : Number(curve.virtual_quote_reserves);
         const vt = mk ? Number(mk.virtual_token_reserves) : Number(curve.virtual_token_reserves);
@@ -247,15 +250,30 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
       }
 
-      // Probe sells: sell the whole probe as soon as its buy has landed.
-      for (const mint of [...probes.keys()]) {
+      // Probe sells: hold a probe while its 30-slot flow is still positive (it may capture a move),
+      // but sell as soon as flow turns negative, after 300 slots, if price is 10% below the probe
+      // cost, or before the curve completes.
+      for (const [mint, pr] of [...probes.entries()]) {
         const pos = state.positions.get(mint);
         const curve = state.curves.get(mint);
         if (pos === undefined) {
           if (!pendingByMint.has(mint)) probes.delete(mint);
           continue;
         }
-        if (curve === undefined || curve.complete || pendingByMint.has(mint)) continue;
+        if (curve === undefined || curve.complete || completedNow.has(mint)) continue;
+        if (pendingByMint.has(mint)) continue;
+        const t = tapes.get(mint);
+        const flowNow = t === undefined ? 0 : flow(t, now, p.window);
+        const mk = marks.get(mint);
+        const vq = mk ? Number(mk.virtual_quote_reserves) : Number(curve.virtual_quote_reserves);
+        const vt = mk ? Number(mk.virtual_token_reserves) : Number(curve.virtual_token_reserves);
+        const tokens = Number(pos.token_amount);
+        const value = ((tokens * vq) / (vt + tokens) / LAMPORTS) * (1 - CURVE_FEE) - tx;
+        const sell =
+          flowNow < 0 ||
+          now - pr.opened > 300 ||
+          (pr.cost > 0 && value < pr.cost * 0.9);
+        if (!sell) continue;
         if (orders.length >= cap) break;
         orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
       }
@@ -317,13 +335,15 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       }
 
       // Guardrail pacing: probe round trips on liquid coins when round trips lag the slot pace.
+      // At most one new probe buy per batch so probes stay a small, bounded part of the book.
       const elapsed = lastSlot! - firstSlot!;
-      const slotsTotal = 400_000;
+      const slotsTotal = 800_000;
       const pace = Math.min(1, elapsed / slotsTotal);
       if (roundTripped.size < Math.ceil(p.targetCoins * pace)) {
         const minRq = (p.probeSol * 10_000) / state.hello.caps.max_order_bps_of_real_reserve;
+        let probeSent = 0;
         for (const mint of traded) {
-          if (orders.length >= cap) break;
+          if (orders.length >= cap || probeSent >= 1) break;
           if (held.has(mint) || probes.has(mint) || pendingByMint.has(mint) || state.positions.has(mint)) continue;
           if (roundTripped.has(mint)) continue;
           const curve = state.curves.get(mint);
@@ -333,6 +353,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(p.probeSol * LAMPORTS)), max_slippage_bps: p.buySlipBps });
           probes.set(mint, true);
           free -= p.probeSol + tx;
+          probeSent++;
         }
       }
       return orders;
